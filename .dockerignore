@@ -1,5 +1,4 @@
 .git
-config.yml
 .env
 .env.*
 bin

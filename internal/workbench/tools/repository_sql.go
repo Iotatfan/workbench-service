@@ -21,24 +21,17 @@ func NewRepository(db *gorm.DB) *SQLRepository {
 }
 
 func (r *SQLRepository) List(ctx context.Context) ([]Item, error) {
-	var rows []struct {
-		Tool             `gorm:"embedded"`
-		GitHubLogin      string `gorm:"column:github_login"`
-		ApprovedHostname string
-	}
-	err := r.db.WithContext(ctx).Table("workbench_tools AS t").
-		Select("t.*, s.github_login, s.approved_hostname").
-		Joins("JOIN workbench_github_sources s ON s.id = t.source_id").
-		Where("t.status = ? AND s.status = ?", "active", "active").
-		Order("t.name COLLATE \"C\", t.id").Scan(&rows).Error
+	var rows []Tool
+	err := r.db.WithContext(ctx).Where("status = ?", "active").
+		Order("name COLLATE \"C\", id").Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("list workbench tools: %w", err)
 	}
 	items := make([]Item, 0, len(rows))
 	for _, row := range rows {
 		canonical, host, err := sources.CanonicalURL(row.CanonicalURL)
-		if err == nil && host == row.ApprovedHostname && canonical == row.CanonicalURL {
-			items = append(items, item(row.Tool, row.GitHubLogin))
+		if err == nil && host == row.SourceHostname && canonical == row.CanonicalURL {
+			items = append(items, item(row, row.SourceGitHubLogin))
 		}
 	}
 	return items, nil
@@ -47,15 +40,18 @@ func (r *SQLRepository) List(ctx context.Context) ([]Item, error) {
 func (r *SQLRepository) Create(ctx context.Context, principal contributors.Principal, in Input, host string) (Item, error) {
 	var result Item
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := contributors.LockActive(tx, principal); err != nil {
-			return err
-		}
-		source, err := sources.LockActive(tx, host)
+		current, err := contributors.LockActive(tx, principal)
 		if err != nil {
 			return err
 		}
+		// Revalidate the canonical URL and ownership using the locked row.
+		canonical, actualHost, err := sources.CanonicalURL(in.URL)
+		expected, valid := contributors.PagesHostname(current.GitHubLogin)
+		if err != nil || canonical != in.URL || actualHost != host || !valid || host != expected {
+			return ErrSourceNotWhitelisted
+		}
 		now := time.Now().UTC()
-		tool := Tool{ID: uuid.NewString(), SourceID: source.ID, Name: in.Name, Description: in.Description, CanonicalURL: in.URL, Category: in.Category, Status: "active", CreatedAt: now, UpdatedAt: now}
+		tool := Tool{ID: uuid.NewString(), SourceHostname: host, SourceGitHubLogin: current.GitHubLogin, Name: in.Name, Description: in.Description, CanonicalURL: in.URL, Category: in.Category, Status: "active", CreatedAt: now, UpdatedAt: now}
 		tool.CreatedByContributorID = &principal.ID
 		// ON CONFLICT keeps the transaction usable for the duplicate lookup.
 		insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "canonical_url"}}, DoNothing: true}).Create(&tool)
@@ -69,7 +65,7 @@ func (r *SQLRepository) Create(ctx context.Context, principal contributors.Princ
 			}
 			return &DuplicateError{ToolID: existing.ID}
 		}
-		result = item(tool, source.GitHubLogin)
+		result = item(tool, current.GitHubLogin)
 		return nil
 	})
 	return result, err

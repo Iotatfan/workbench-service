@@ -11,6 +11,8 @@ Always load `golang-how-to` for Go coding, review, debugging, or setup tasks.
 
 ## Operation and secrets
 
+- Docker builds require root `config.yml` in the build context. The runtime image explicitly includes it at `/app/config.yml`, owned by UID/GID 65532 with mode 0400; environment overrides still apply. Do not print configuration values. Embedded YAML changes require rebuilding and redeploying.
+
 - `go run ./cmd/app` accepts optional root `config.yml` or environment-only configuration. Never inspect/copy local configuration, `.env`, process secrets, or another repository's history. Do not print credentials, tokens, cookies, or OAuth callback queries.
 - Preserve `workbench.*`, `postgres.*`, and `redis.*` keys with underscore environment bindings. `PORT` overrides `SERVER_PORT`/YAML, then defaults to 8080. No collection JWT, admin, Cloudinary, or short-link settings are required.
 - GitHub OAuth requires complete `workbench.github.client_id`, `client_secret`, and `callback_url`, HTTPS frontend/callback URLs on the same parent site, and the exact callback route. All empty disables auth/submissions; partial configuration fails startup.

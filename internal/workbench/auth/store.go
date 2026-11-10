@@ -29,6 +29,7 @@ type OAuthState struct {
 type Session struct {
 	ContributorID string    `json:"contributorId"`
 	GitHubUserID  string    `json:"githubUserId"`
+	GitHubLogin   string    `json:"githubLogin"`
 	CSRFToken     string    `json:"csrfToken"`
 	ExpiresAt     time.Time `json:"expiresAt"`
 }

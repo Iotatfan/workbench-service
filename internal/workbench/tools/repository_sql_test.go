@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/iotatfan/workbench-service/internal/workbench/contributors"
-	"github.com/iotatfan/workbench-service/internal/workbench/sources"
 	"github.com/iotatfan/workbench-service/migrations"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -23,14 +22,16 @@ import (
 func approvedContributor(t *testing.T, db *gorm.DB) contributors.Principal {
 	t.Helper()
 	now := time.Now().UTC()
-	row := contributors.Contributor{ID: uuid.NewString(), GitHubUserID: "42", GitHubLogin: "curator", Status: "active", VerifiedAt: now, CreatedAt: now, UpdatedAt: now}
+	row := contributors.Contributor{ID: uuid.NewString(), GitHubUserID: "42", GitHubLogin: "Owner", Status: "active", VerifiedAt: now, CreatedAt: now, UpdatedAt: now}
 	if err := db.Create(&row).Error; err != nil {
 		t.Fatal(err)
 	}
 	return contributors.Principal{ID: row.ID, GitHubUserID: row.GitHubUserID, GitHubLogin: row.GitHubLogin}
 }
 
-func integrationDB(t *testing.T) *gorm.DB {
+func integrationDB(t *testing.T) *gorm.DB { return integrationSchema(t, true) }
+
+func integrationSchema(t *testing.T, migrate bool) *gorm.DB {
 	t.Helper()
 	dsn := os.Getenv("WORKBENCH_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -72,29 +73,20 @@ func integrationDB(t *testing.T) *gorm.DB {
 			t.Error(err)
 		}
 	})
-	if err := migrations.Workbench(context.Background(), scoped); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrations.Workbench(context.Background(), scoped); err != nil {
-		t.Fatalf("migration not rerunnable: %v", err)
+	if migrate {
+		if err := migrations.Workbench(context.Background(), scoped); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrations.Workbench(context.Background(), scoped); err != nil {
+			t.Fatalf("migration not rerunnable: %v", err)
+		}
 	}
 	return scoped
-}
-
-func approvedSource(t *testing.T, db *gorm.DB) sources.Source {
-	t.Helper()
-	now := time.Now().UTC()
-	s := sources.Source{ID: uuid.NewString(), GitHubLogin: "Owner", ApprovedHostname: "owner.github.io", Status: "active", VerifiedAt: now, CreatedAt: now, UpdatedAt: now}
-	if err := db.Create(&s).Error; err != nil {
-		t.Fatal(err)
-	}
-	return s
 }
 
 func TestSQLRepositoryCatalog(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	source := approvedSource(t, db)
 	r := NewRepository(db)
 	ctx := context.Background()
 	in := Input{Name: "Tool", URL: "https://owner.github.io/tool/", Category: "Dev"}
@@ -122,25 +114,6 @@ func TestSQLRepositoryCatalog(t *testing.T) {
 	if err != nil || len(items) != 1 || items[0].GitHubLogin != "Owner" {
 		t.Fatalf("%+v %v", items, err)
 	}
-	setStatus := func(status string) {
-		t.Helper()
-		if err := db.Model(&sources.Source{}).Where("id = ?", source.ID).Update("status", status).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
-	setStatus("revoked")
-	items, err = r.List(ctx)
-	if err != nil || len(items) != 0 {
-		t.Fatalf("revoked source visible: %v %v", items, err)
-	}
-	if _, err := NewService(r).Create(ctx, principal, in); !errors.Is(err, ErrSourceNotWhitelisted) {
-		t.Fatalf("revoked duplicate returned %v", err)
-	}
-	setStatus("active")
-	items, err = r.List(ctx)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("restored source missing: %v %v", items, err)
-	}
 	if err := db.Model(&Tool{}).Where("id = ?", created.ID).Update("status", "disabled").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -148,9 +121,7 @@ func TestSQLRepositoryCatalog(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatalf("disabled tool visible: %v %v", items, err)
 	}
-	if err := db.Model(&sources.Source{}).Where("id = ?", source.ID).Update("approved_hostname", "other.github.io").Error; err == nil {
-		t.Fatal("referenced hostname changed")
-	}
+
 	if _, err := NewService(r).Create(ctx, principal, Input{Name: "Unknown", Category: "Dev", URL: "https://unknown.github.io/"}); !errors.Is(err, ErrSourceNotWhitelisted) {
 		t.Fatalf("unknown source returned %v", err)
 	}
@@ -159,7 +130,6 @@ func TestSQLRepositoryCatalog(t *testing.T) {
 func TestSQLRepositoryOrderingAndStoredAuthority(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	s := approvedSource(t, db)
 	r := NewRepository(db)
 	ctx := context.Background()
 	for _, in := range []Input{{Name: "Z", Category: "Dev", URL: "https://owner.github.io/z"}, {Name: "A", Category: "Dev", URL: "https://owner.github.io/b"}, {Name: "A", Category: "Dev", URL: "https://owner.github.io/a"}} {
@@ -167,7 +137,7 @@ func TestSQLRepositoryOrderingAndStoredAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	invalid := Tool{ID: uuid.NewString(), SourceID: s.ID, Name: "Invalid", Category: "Dev", CanonicalURL: "https://evil.github.io/", Status: "active", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	invalid := Tool{ID: uuid.NewString(), SourceHostname: "owner.github.io", SourceGitHubLogin: "Owner", Name: "Invalid", Category: "Dev", CanonicalURL: "https://evil.github.io/", Status: "active", CreatedAt: time.Now(), UpdatedAt: time.Now()}
 	if err := db.Create(&invalid).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +166,6 @@ func TestSQLRepositoryOrderingAndStoredAuthority(t *testing.T) {
 func TestSQLRepositoryConcurrentDuplicates(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	approvedSource(t, db)
 	r := NewRepository(db)
 	const count = 8
 	results := make(chan error, count)
@@ -232,14 +201,13 @@ func TestSQLRepositoryConcurrentDuplicates(t *testing.T) {
 func TestSQLRepositoryRevocationWins(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	source := approvedSource(t, db)
 	r := NewRepository(db)
 	tx := db.Begin()
 	if tx.Error != nil {
 		t.Fatal(tx.Error)
 	}
 	defer tx.Rollback()
-	if err := tx.Model(&sources.Source{}).Where("id = ?", source.ID).Update("status", "revoked").Error; err != nil {
+	if err := tx.Model(&contributors.Contributor{}).Where("id = ?", principal.ID).Update("status", "revoked").Error; err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -250,24 +218,23 @@ func TestSQLRepositoryRevocationWins(t *testing.T) {
 		result <- err
 	}()
 	// Whether the request starts before or after commit, it cannot approve the
-	// source whose revocation already holds the row lock.
+	// contributor whose revocation already holds the row lock.
 	if err := tx.Commit().Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-result; !errors.Is(err, ErrSourceNotWhitelisted) {
+	if err := <-result; !errors.Is(err, contributors.ErrNotApproved) {
 		t.Fatalf("revocation lost: %v", err)
 	}
 }
 
-func TestSQLRepositoryCreationHoldsSourceLock(t *testing.T) {
+func TestSQLRepositoryCreationHoldsContributorLock(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	source := approvedSource(t, db)
 	locked, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
-	// Pause insertion after Create has acquired the source row lock.
+	// Pause insertion after Create has acquired the contributor row lock.
 	if err := db.Callback().Create().Before("gorm:create").Register("test_pause_tool_insert", func(tx *gorm.DB) {
 		if tx.Statement.Table == "workbench_tools" {
 			close(locked)
@@ -284,34 +251,33 @@ func TestSQLRepositoryCreationHoldsSourceLock(t *testing.T) {
 	select {
 	case <-locked:
 	case <-time.After(5 * time.Second):
-		t.Fatal("creation did not acquire source")
+		t.Fatal("creation did not acquire contributor")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	if err := db.WithContext(ctx).Model(&sources.Source{}).Where("id = ?", source.ID).Update("status", "revoked").Error; err == nil {
-		t.Fatal("revocation bypassed creation's source lock")
+	if err := db.WithContext(ctx).Model(&contributors.Contributor{}).Where("id = ?", principal.ID).Update("status", "revoked").Error; err == nil {
+		t.Fatal("revocation bypassed creation's contributor lock")
 	}
 	unblock()
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&sources.Source{}).Where("id = ?", source.ID).Update("status", "revoked").Error; err != nil {
+	if err := db.Model(&contributors.Contributor{}).Where("id = ?", principal.ID).Update("status", "revoked").Error; err != nil {
 		t.Fatal(err)
 	}
 	items, err := NewRepository(db).List(context.Background())
-	if err != nil || len(items) != 0 {
-		t.Fatalf("subsequent revocation did not hide tool: %v %v", items, err)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("contributor revocation hid a published tool: %v %v", items, err)
 	}
 }
 
 func TestContributorRevocationAndHistoricalTools(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	source := approvedSource(t, db)
 	ctx := context.Background()
 	service := NewService(NewRepository(db))
 	// Pre-upgrade rows retain null attribution and remain publicly visible.
-	legacy := Tool{ID: uuid.NewString(), SourceID: source.ID, Name: "Legacy", Category: "Dev", CanonicalURL: "https://owner.github.io/legacy", Status: "active", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	legacy := Tool{ID: uuid.NewString(), SourceHostname: "owner.github.io", SourceGitHubLogin: "Owner", Name: "Legacy", Category: "Dev", CanonicalURL: "https://owner.github.io/legacy", Status: "active", CreatedAt: time.Now(), UpdatedAt: time.Now()}
 	if err := db.Create(&legacy).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -342,5 +308,115 @@ func TestContributorRevocationAndHistoricalTools(t *testing.T) {
 	items, err := service.List(ctx)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("contributor revocation hid published tools: %v %v", items, err)
+	}
+}
+
+func TestSQLRepositoryLockedUsernameAndOwnership(t *testing.T) {
+	db := integrationDB(t)
+	principal := approvedContributor(t, db)
+	repository := NewRepository(db)
+	ctx := context.Background()
+	// Bypass service prechecks to prove the persistence boundary checks ownership too.
+	in := Input{Name: "Other", Category: "Dev", URL: "https://other.github.io/tool/"}
+	if _, err := repository.Create(ctx, principal, in, "other.github.io"); !errors.Is(err, ErrSourceNotWhitelisted) {
+		t.Fatalf("cross-account URL accepted: %v", err)
+	}
+	if err := db.Model(&contributors.Contributor{}).Where("id = ?", principal.ID).Update("github_login", "Other").Error; err != nil {
+		t.Fatal(err)
+	}
+	in.URL = "https://owner.github.io/tool/"
+	if _, err := repository.Create(ctx, principal, in, "owner.github.io"); !errors.Is(err, contributors.ErrNotApproved) {
+		t.Fatalf("stale session username accepted: %v", err)
+	}
+	principal.GitHubLogin = "Other"
+	if _, err := repository.Create(ctx, principal, in, "owner.github.io"); !errors.Is(err, ErrSourceNotWhitelisted) {
+		t.Fatalf("locked owner bypassed: %v", err)
+	}
+	in.URL = "https://other.github.io/tool/"
+	if _, err := repository.Create(ctx, principal, in, "other.github.io"); err != nil {
+		t.Fatal(err)
+	}
+	// An approved second account cannot inspect duplicate identity through creation.
+	now := time.Now().UTC()
+	second := contributors.Contributor{ID: uuid.NewString(), GitHubUserID: "43", GitHubLogin: "Owner", Status: "active", VerifiedAt: now, CreatedAt: now, UpdatedAt: now}
+	if err := db.Create(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	other := contributors.Principal{ID: second.ID, GitHubUserID: second.GitHubUserID, GitHubLogin: second.GitHubLogin}
+	if _, err := repository.Create(ctx, other, in, "other.github.io"); !errors.Is(err, ErrSourceNotWhitelisted) {
+		t.Fatalf("cross-account duplicate returned %v", err)
+	}
+	var count int64
+	if err := db.Model(&Tool{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("count=%d err=%v", count, err)
+	}
+}
+
+func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
+	db := integrationSchema(t, false)
+	for _, name := range []string{"20261109_workbench_sources_and_tools.sql", "20261110_workbench_contributors.sql"} {
+		sql, err := os.ReadFile("../../../migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(string(sql)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := time.Now().UTC().Truncate(time.Second)
+	sourceID, hiddenID := uuid.NewString(), uuid.NewString()
+	for _, source := range []struct{ id, login, host, status string }{
+		{sourceID, "Original", "original.github.io", "active"},
+		{hiddenID, "Hidden", "hidden.github.io", "revoked"},
+	} {
+		if err := db.Exec(`INSERT INTO workbench_github_sources (id, github_login, approved_hostname, status, verified_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`, source.id, source.login, source.host, source.status, stamp, stamp, stamp).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	principal := approvedContributor(t, db)
+	visibleID, disabledID := uuid.NewString(), uuid.NewString()
+	for _, tool := range []struct {
+		id, source, url string
+		contributor     *string
+	}{
+		{visibleID, sourceID, "https://original.github.io/tool/", &principal.ID},
+		{disabledID, hiddenID, "https://hidden.github.io/tool/", nil},
+	} {
+		if err := db.Exec(`INSERT INTO workbench_tools (id, source_id, name, canonical_url, category, created_by_contributor_id, created_at, updated_at)
+            VALUES (?, ?, 'Legacy', ?, 'Dev', ?, ?, ?)`, tool.id, tool.source, tool.url, tool.contributor, stamp, stamp).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := migrations.Workbench(context.Background(), db); err != nil {
+			t.Fatalf("upgrade run %d: %v", i, err)
+		}
+	}
+	if db.Migrator().HasTable("workbench_github_sources") || db.Migrator().HasColumn("workbench_tools", "source_id") {
+		t.Fatal("legacy whitelist remains")
+	}
+	var rows []Tool
+	if err := db.Order("canonical_url").Find(&rows).Error; err != nil || len(rows) != 2 {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	for _, row := range rows {
+		if !row.CreatedAt.Equal(stamp) || !row.UpdatedAt.Equal(stamp) {
+			t.Fatal("migration changed lifecycle timestamps")
+		}
+		if row.ID == disabledID && (row.Status != "disabled" || row.CreatedByContributorID != nil || row.SourceHostname != "hidden.github.io") {
+			t.Fatalf("hidden legacy tool changed: %+v", row)
+		}
+		if row.ID == visibleID && (row.Status != "active" || row.CreatedByContributorID == nil || *row.CreatedByContributorID != principal.ID || row.SourceGitHubLogin != "Original") {
+			t.Fatalf("legacy attribution changed: %+v", row)
+		}
+	}
+	var count int64
+	if err := db.Model(&contributors.Contributor{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("unexpected approvals: %d %v", count, err)
+	}
+	items, err := NewRepository(db).List(context.Background())
+	if err != nil || len(items) != 1 || items[0].ID != visibleID || items[0].GitHubLogin != "Original" {
+		t.Fatalf("catalog=%v err=%v", items, err)
 	}
 }

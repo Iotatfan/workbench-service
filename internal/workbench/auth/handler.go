@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -149,8 +150,11 @@ func (h *Handler) Callback(c *gin.Context) {
 		h.redirect(c, "service_unavailable")
 		return
 	}
-	// The verified display login remains operator-managed; only the provider ID
-	// establishes identity. A GitHub rename never moves host approval.
+	// Numeric identity authenticates the user; the approved login grants host authority.
+	if !strings.EqualFold(identity.Login, principal.GitHubLogin) {
+		h.redirect(c, "contributor_not_whitelisted")
+		return
+	}
 	if err := h.issue(c, principal); err != nil {
 		h.redirect(c, "service_unavailable")
 		return
@@ -174,7 +178,7 @@ func (h *Handler) issue(c *gin.Context, p contributors.Principal) error {
 			return err
 		}
 	}
-	record := Session{ContributorID: p.ID, GitHubUserID: p.GitHubUserID, CSRFToken: csrf, ExpiresAt: time.Now().Add(SessionLifetime)}
+	record := Session{ContributorID: p.ID, GitHubUserID: p.GitHubUserID, GitHubLogin: p.GitHubLogin, CSRFToken: csrf, ExpiresAt: time.Now().Add(SessionLifetime)}
 	if err := h.store.PutSession(ctx, token, record); err != nil {
 		return err
 	}
@@ -204,7 +208,7 @@ func (h *Handler) RequireSession() gin.HandlerFunc {
 		ctx, cancel = context.WithTimeout(c.Request.Context(), 5*time.Second)
 		principal, err := h.contributors.FindActive(ctx, record.GitHubUserID)
 		cancel()
-		if errors.Is(err, contributors.ErrNotApproved) || err == nil && principal.ID != record.ContributorID {
+		if errors.Is(err, contributors.ErrNotApproved) || err == nil && (principal.ID != record.ContributorID || !strings.EqualFold(principal.GitHubLogin, record.GitHubLogin)) {
 			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 			deleteErr := h.store.DeleteSession(ctx, token)
 			cancel()

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -32,6 +34,16 @@ type Principal struct {
 	GitHubLogin  string `json:"githubLogin"`
 }
 
+var loginPattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
+
+// PagesHostname derives authority only from an operator-approved GitHub login.
+func PagesHostname(login string) (string, bool) {
+	if !loginPattern.MatchString(login) {
+		return "", false
+	}
+	return strings.ToLower(login) + ".github.io", true
+}
+
 type principalKey struct{}
 
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
@@ -57,13 +69,19 @@ func (r *SQLRepository) FindActive(ctx context.Context, githubID string) (Princi
 }
 
 // LockActive revalidates identity within the caller's creation transaction.
-// All writers acquire contributor locks before hosting-source locks.
-func LockActive(tx *gorm.DB, p Principal) error {
+func LockActive(tx *gorm.DB, p Principal) (Principal, error) {
 	if p.ID == "" || p.GitHubUserID == "" {
-		return ErrUnauthenticated
+		return Principal{}, ErrUnauthenticated
 	}
-	_, err := findActive(tx.Clauses(clause.Locking{Strength: "UPDATE"}), "id = ? AND github_user_id = ? AND status = ?", p.ID, p.GitHubUserID, "active")
-	return err
+	current, err := findActive(tx.Clauses(clause.Locking{Strength: "UPDATE"}), "id = ? AND github_user_id = ? AND status = ?", p.ID, p.GitHubUserID, "active")
+	if err != nil {
+		return Principal{}, err
+	}
+	// A changed approval must not transfer an already-issued session's authority.
+	if !strings.EqualFold(current.GitHubLogin, p.GitHubLogin) {
+		return Principal{}, ErrNotApproved
+	}
+	return current, nil
 }
 
 func findActive(db *gorm.DB, condition string, args ...any) (Principal, error) {
@@ -74,6 +92,9 @@ func findActive(db *gorm.DB, condition string, args ...any) (Principal, error) {
 	}
 	if err != nil {
 		return Principal{}, fmt.Errorf("lookup workbench contributor: %w", err)
+	}
+	if _, valid := PagesHostname(row.GitHubLogin); !valid {
+		return Principal{}, ErrNotApproved
 	}
 	return Principal{ID: row.ID, GitHubUserID: row.GitHubUserID, GitHubLogin: row.GitHubLogin}, nil
 }

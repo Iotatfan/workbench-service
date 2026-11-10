@@ -3,8 +3,9 @@ package tools
 import "time"
 
 type Tool struct {
-	ID                     string  `gorm:"type:uuid;primaryKey"`
-	SourceID               string  `gorm:"type:uuid"`
+	ID                     string `gorm:"type:uuid;primaryKey"`
+	SourceHostname         string
+	SourceGitHubLogin      string  `gorm:"column:source_github_login"`
 	CreatedByContributorID *string `gorm:"type:uuid"`
 	Name                   string
 	Description            string

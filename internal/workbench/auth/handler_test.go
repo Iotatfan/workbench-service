@@ -106,7 +106,7 @@ func (p *fakeProvider) Exchange(_ context.Context, code, verifier string) (GitHu
 	if code != "github-code" || verifier != p.verifier {
 		return GitHubIdentity{}, ErrProvider
 	}
-	return GitHubIdentity{ID: "9007199254740993", Login: "renamed-user"}, p.err
+	return GitHubIdentity{ID: "9007199254740993", Login: "VERIFIED-login"}, p.err
 }
 
 func authEngine(h *Handler) *gin.Engine {
@@ -247,6 +247,9 @@ func TestCallbackFailuresAndReplay(t *testing.T) {
 		{"unapproved", func(_ *memoryStore, r *fakeContributors, _ *fakeProvider, _ *http.Request, _ string) {
 			r.err = contributors.ErrNotApproved
 		}, 303, "contributor_not_whitelisted", 1},
+		{"renamed account", func(_ *memoryStore, r *fakeContributors, _ *fakeProvider, _ *http.Request, _ string) {
+			r.principal.GitHubLogin = "previous-login"
+		}, 303, "contributor_not_whitelisted", 1},
 		{"database offline", func(_ *memoryStore, r *fakeContributors, _ *fakeProvider, _ *http.Request, _ string) {
 			r.err = errors.New("offline")
 		}, 303, "service_unavailable", 1},
@@ -304,6 +307,12 @@ func TestSessionFailuresAndDisabledLogin(t *testing.T) {
 			s.sessions[token] = record
 		}, 401, "authentication_required"},
 		{"revoked", func(_ *Handler, _ *memoryStore, r *fakeContributors, _ string) { r.err = contributors.ErrNotApproved }, 403, "contributor_not_whitelisted"},
+		{"approved login changed", func(_ *Handler, _ *memoryStore, r *fakeContributors, _ string) { r.principal.GitHubLogin = "other" }, 403, "contributor_not_whitelisted"},
+		{"legacy session", func(_ *Handler, s *memoryStore, _ *fakeContributors, token string) {
+			record := s.sessions[token]
+			record.GitHubLogin = ""
+			s.sessions[token] = record
+		}, 403, "contributor_not_whitelisted"},
 		{"identity mismatch", func(_ *Handler, _ *memoryStore, r *fakeContributors, _ string) { r.principal.ID = "different" }, 403, "contributor_not_whitelisted"},
 		{"database offline", func(_ *Handler, _ *memoryStore, r *fakeContributors, _ string) { r.err = errors.New("offline") }, 503, "service_unavailable"},
 		{"redis offline", func(_ *Handler, s *memoryStore, _ *fakeContributors, _ string) { s.err = errors.New("offline") }, 503, "service_unavailable"},
@@ -315,7 +324,7 @@ func TestSessionFailuresAndDisabledLogin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store.sessions[token] = Session{ContributorID: "contributor-id", GitHubUserID: "9007199254740993", CSRFToken: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
+			store.sessions[token] = Session{ContributorID: "contributor-id", GitHubUserID: "9007199254740993", GitHubLogin: "verified-login", CSRFToken: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
 			tc.change(h, store, repository, token)
 			req := httptest.NewRequest("GET", "/session", nil)
 			req.AddCookie(&http.Cookie{Name: SessionCookie, Value: token})

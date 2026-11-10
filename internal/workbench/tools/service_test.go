@@ -1,6 +1,9 @@
 package tools
 
 import (
+	"context"
+	"errors"
+	"github.com/iotatfan/workbench-service/internal/workbench/contributors"
 	"strings"
 	"testing"
 )
@@ -34,6 +37,32 @@ func TestValidateInput(t *testing.T) {
 			}
 			if tc.valid && (got.URL != "https://owner.github.io/" || host != "owner.github.io" || got.Description != strings.TrimSpace(in.Description)) {
 				t.Fatalf("unexpected normalized input: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCreateOnlyOwnPages(t *testing.T) {
+	principal := contributors.Principal{ID: "local-id", GitHubUserID: "42", GitHubLogin: "Iotatfan"}
+	for _, tc := range []struct {
+		name, url string
+		want      error
+		calls     int
+	}{
+		{"own project", "https://iotatfan.github.io/project/", nil, 1},
+		{"case and default port", "https://IOTATFAN.github.io:443/a/../tool/", nil, 1},
+		{"different user", "https://other.github.io/tool/", ErrSourceNotWhitelisted, 0},
+		{"organization", "https://endfield-org.github.io/tool/", ErrSourceNotWhitelisted, 0},
+		{"prefix spoof", "https://iotatfan-evil.github.io/", ErrSourceNotWhitelisted, 0},
+		{"suffix spoof", "https://iotatfan.github.io.evil.example/", ErrInvalidInput, 0},
+		{"custom domain", "https://workbench.iotatfan.com/", ErrInvalidInput, 0},
+		{"nested subdomain", "https://x.iotatfan.github.io/", ErrInvalidInput, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository := &fakeRepository{}
+			_, err := NewService(repository).Create(context.Background(), principal, Input{Name: "Tool", Category: "Dev", URL: tc.url})
+			if !errors.Is(err, tc.want) || repository.calls != tc.calls {
+				t.Fatalf("err=%v calls=%d", err, repository.calls)
 			}
 		})
 	}

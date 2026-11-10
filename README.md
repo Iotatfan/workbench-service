@@ -34,8 +34,11 @@ GitHub settings empty disables login/submissions; partial settings fail startup.
 The Docker image starts only `/app/workbench-service`, as a non-root user. It
 accepts the same environment variables and contains a separate
 `/app/workbench-migrate` executable; it does not run migrations automatically.
-Real configuration, `.env`, Git history, and credentials are excluded from the
-build context. Keep secrets out of source control and command history.
+Docker builds require root `config.yml` in the build context and copy it to
+`/app/config.yml`, owned by the runtime user with mode 0400. Environment variables
+still override YAML values. Values embedded in this file become part of the image;
+use environment overrides for deployment secrets. `.env` and Git history remain
+excluded from the build context. Rebuild and redeploy after changing embedded YAML.
 
 ## API and frontend integration
 

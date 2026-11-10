@@ -12,7 +12,7 @@ import (
 
 var (
 	ErrInvalidInput         = errors.New("invalid tool input")
-	ErrSourceNotWhitelisted = sources.ErrNotApproved
+	ErrSourceNotWhitelisted = errors.New("URL must use the contributor Pages hostname")
 )
 
 type DuplicateError struct{ ToolID string }
@@ -58,6 +58,10 @@ func (s *Service) Create(ctx context.Context, principal contributors.Principal, 
 	validated, host, err := ValidateInput(in)
 	if err != nil {
 		return Item{}, err
+	}
+	expected, valid := contributors.PagesHostname(principal.GitHubLogin)
+	if !valid || host != expected {
+		return Item{}, ErrSourceNotWhitelisted
 	}
 	return s.repository.Create(ctx, principal, validated, host)
 }

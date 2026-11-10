@@ -31,7 +31,7 @@ func handlerEngine(r Repository) *gin.Engine {
 	h := NewHandler(NewService(r))
 	g.GET("/tools", h.List)
 	g.POST("/tools", func(c *gin.Context) {
-		c.Request = c.Request.WithContext(contributors.WithPrincipal(c.Request.Context(), contributors.Principal{ID: "contributor", GitHubUserID: "42"}))
+		c.Request = c.Request.WithContext(contributors.WithPrincipal(c.Request.Context(), contributors.Principal{ID: "contributor", GitHubUserID: "42", GitHubLogin: "Owner"}))
 		c.Next()
 	}, h.Create)
 	return g
@@ -93,6 +93,7 @@ func TestHandlerCreate(t *testing.T) {
 		{"multiple documents", valid + ` {}`, nil, 400, "invalid_input", 0},
 		{"invalid metadata", `{"name":"","url":"https://owner.github.io","category":"Dev"}`, nil, 400, "invalid_input", 0},
 		{"oversize", strings.Repeat(" ", MaxBodyBytes+1), nil, 413, "payload_too_large", 0},
+		{"different owner", strings.Replace(valid, "owner.github.io", "other.github.io", 1), nil, 403, "source_not_whitelisted", 0},
 		{"unapproved", valid, ErrSourceNotWhitelisted, 403, "source_not_whitelisted", 1},
 		{"duplicate", valid, &DuplicateError{ToolID: "existing"}, 409, "tool_already_exists", 1},
 		{"offline", valid, errors.New("database offline"), 503, "service_unavailable", 1},

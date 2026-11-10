@@ -138,7 +138,7 @@ func respondError(c *gin.Context, err error) {
 	case errors.Is(err, ErrInvalidInput):
 		common.APIErrorResponse(c, 400, "invalid_input", "Provide valid tool metadata and an HTTPS GitHub Pages URL.", "")
 	case errors.Is(err, ErrSourceNotWhitelisted):
-		common.APIErrorResponse(c, 403, "source_not_whitelisted", "This tool's hosting account is not approved.", "")
+		common.APIErrorResponse(c, 403, "source_not_whitelisted", "Submit a URL hosted at your own approved GitHub username.github.io.", "")
 	case errors.As(err, &duplicate):
 		common.APIErrorResponse(c, 409, "tool_already_exists", "This tool already exists.", duplicate.ToolID)
 	default:
