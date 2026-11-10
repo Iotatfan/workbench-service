@@ -1,0 +1,28 @@
+server:
+  # PORT overrides SERVER_PORT/config.yml; default is 8080.
+  port: 8080
+
+workbench:
+  frontend_origin: "https://workbench.example.com"
+  # Trust only verified ingress IPs/CIDRs. Empty ignores forwarding headers.
+  trusted_proxies: []
+  github:
+    # Keep all empty to disable login and submissions. Public reads still work.
+    client_id: ""
+    client_secret: "" # Prefer WORKBENCH_GITHUB_CLIENT_SECRET.
+    # Example: https://api.example.com/api/workbench/v1/auth/github/callback
+    callback_url: ""
+
+postgres:
+  host: "localhost"
+  port: 5432
+  user: "workbench_runtime"
+  password: ""
+  dbname: "shared"
+
+redis:
+  host: "localhost"
+  port: 6379
+  password: ""
+  # Use the same database number as the existing deployment to retain sessions/limits.
+  database: 0

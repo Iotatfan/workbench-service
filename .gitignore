@@ -1,0 +1,9 @@
+config.yml
+.env
+.env.*
+!.env.example
+/bin/
+/coverage.out
+*.log
+*.exe
+.code-workspace

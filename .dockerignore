@@ -1,0 +1,10 @@
+.git
+config.yml
+.env
+.env.*
+bin
+coverage.out
+*.log
+*.exe
+*.pem
+*.key
