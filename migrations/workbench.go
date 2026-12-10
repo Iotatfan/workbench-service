@@ -18,6 +18,9 @@ var contributorSchema string
 //go:embed 20261110_workbench_own_pages.sql
 var ownPagesSchema string
 
+//go:embed 20261208_workbench_source_host_approvals.sql
+var sourceHostApprovalsSchema string
+
 func Workbench(ctx context.Context, db *gorm.DB) error {
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext('workbench:migrations'))").Error; err != nil {
@@ -38,7 +41,10 @@ func Workbench(ctx context.Context, db *gorm.DB) error {
 				return err
 			}
 		}
-		return tx.Exec(ownPagesSchema).Error
+		if err := tx.Exec(ownPagesSchema).Error; err != nil {
+			return err
+		}
+		return tx.Exec(sourceHostApprovalsSchema).Error
 	}); err != nil {
 		return fmt.Errorf("migrate workbench: %w", err)
 	}

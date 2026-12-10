@@ -6,6 +6,9 @@ workbench:
   frontend_origin: "https://workbench.example.com"
   # Trust only verified ingress IPs/CIDRs. Empty ignores forwarding headers.
   trusted_proxies: []
+  # Operators manage sign-in approval in workbench_contributors.
+  # Approved contributors can submit their own <username>.github.io URLs or
+  # external HTTPS URLs with an exact hostname grant in workbench_source_host_approvals.
   github:
     # Keep all empty to disable login and submissions. Public reads still work.
     client_id: ""

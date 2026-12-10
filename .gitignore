@@ -7,3 +7,4 @@ config.yml
 *.log
 *.exe
 .code-workspace
+migrations/*.sql

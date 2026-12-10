@@ -3,6 +3,7 @@ package sources
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -30,6 +31,29 @@ func TestCanonicalURL(t *testing.T) {
 			again, _, err := CanonicalURL(canonical)
 			if err != nil || again != canonical {
 				t.Fatalf("not idempotent: %q, %v", again, err)
+			}
+		})
+	}
+}
+
+func TestCanonicalURLDNSLengthLimits(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	maxHost := strings.Join([]string{label, label, label, strings.Repeat("b", 61)}, ".")
+	for _, tc := range []struct {
+		name, host string
+		valid      bool
+	}{
+		{name: "maximum label and hostname", host: maxHost, valid: true},
+		{name: "hostname too long", host: maxHost + "b"},
+		{name: "label too long", host: label + "a.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, host, err := CanonicalURL("https://" + tc.host + "/")
+			if tc.valid && (err != nil || host != tc.host) {
+				t.Fatalf("expected valid hostname, got %q and %v", host, err)
+			}
+			if !tc.valid && err == nil {
+				t.Fatal("accepted hostname above length limit")
 			}
 		})
 	}

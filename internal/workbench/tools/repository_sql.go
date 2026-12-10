@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -44,15 +45,17 @@ func (r *SQLRepository) Create(ctx context.Context, principal contributors.Princ
 		if err != nil {
 			return err
 		}
-		// Revalidate the canonical URL and ownership using the locked row.
+		// Revalidate the canonical URL before checking authority or duplicates.
 		canonical, actualHost, err := sources.CanonicalURL(in.URL)
-		expected, valid := contributors.PagesHostname(current.GitHubLogin)
-		if err != nil || canonical != in.URL || actualHost != host || !valid || host != expected {
+		if err != nil || canonical != in.URL || actualHost != host {
 			return ErrSourceNotWhitelisted
+		}
+		if err := requireSourceApproval(tx, current, host); err != nil {
+			return err
 		}
 		now := time.Now().UTC()
 		tool := Tool{ID: uuid.NewString(), SourceHostname: host, SourceGitHubLogin: current.GitHubLogin, Name: in.Name, Description: in.Description, CanonicalURL: in.URL, Category: in.Category, Status: "active", CreatedAt: now, UpdatedAt: now}
-		tool.CreatedByContributorID = &principal.ID
+		tool.CreatedByContributorID = &current.ID
 		// ON CONFLICT keeps the transaction usable for the duplicate lookup.
 		insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "canonical_url"}}, DoNothing: true}).Create(&tool)
 		if insert.Error != nil {
@@ -69,4 +72,26 @@ func (r *SQLRepository) Create(ctx context.Context, principal contributors.Princ
 		return nil
 	})
 	return result, err
+}
+
+func requireSourceApproval(tx *gorm.DB, contributor contributors.Principal, host string) error {
+	if sources.IsGitHubPagesHost(host) {
+		if expected, valid := contributors.PagesHostname(contributor.GitHubLogin); !valid || host != expected {
+			return ErrSourceNotWhitelisted
+		}
+		return nil
+	}
+
+	// Hold the approval through commit so a revocation cannot race the insert.
+	var approval struct{ Hostname string }
+	err := tx.Table("workbench_source_host_approvals").Select("hostname").
+		Where("contributor_id = ? AND hostname = ? AND status = ?", contributor.ID, host, "active").
+		Clauses(clause.Locking{Strength: "SHARE"}).Take(&approval).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrSourceNotWhitelisted
+	}
+	if err != nil {
+		return fmt.Errorf("lock workbench source host approval: %w", err)
+	}
+	return nil
 }

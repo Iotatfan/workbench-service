@@ -2,7 +2,9 @@
 
 Independent Go API for the shared Workbench tool catalog. Extracted from the
 collection backend; it has no dependency on that repository or its credentials.
-The existing PostgreSQL tables, Redis keys, and six Workbench routes are retained.
+The service retains PostgreSQL data, Redis namespaces, and six Workbench routes.
+Approved contributors can submit tools from their own GitHub Pages hostname or an
+external hostname an operator has approved for them.
 
 ## Run and configure
 
@@ -53,8 +55,10 @@ excluded from the build context. Rebuild and redeploy after changing embedded YA
 
 Catalog responses remain `{tools:[...]}` and `{tool:...}`. Errors retain
 `{error:{code,message,toolId?}}`. POST accepts name, optional description, deployed
-HTTPS GitHub Pages URL, and category, with strict metadata and 8 KiB body limits.
-Duplicates cannot overwrite metadata. See [the complete contract](workbench-backend-plan.md).
+HTTPS URL, and category, with strict metadata and 8 KiB body limits. An invalid URL
+returns `400 invalid_input`. A valid URL on a hostname the contributor lacks
+permission to use returns `403 source_not_whitelisted`. Duplicates cannot overwrite
+metadata. [Complete API contract](workbench-backend-plan.md)
 
 Login uses PKCE, state, and one-use browser binding. Only manually approved stable
 GitHub numeric user IDs can establish sessions; provider tokens are discarded.
@@ -67,7 +71,10 @@ credentials included, and retain the returned `csrfToken` in memory. Submit tool
 and logout with credentials and `X-CSRF-Token`; both also require the exact
 configured frontend Origin. Tool use remains anonymous. CORS supports credentials
 only for the configured frontend origin. All backend responses are no-store;
-frontend-cached copies remain until refreshed. Render metadata as text.
+frontend-cached copies remain until refreshed. Render metadata as text. Explain
+that submissions require an own-account Pages URL or an external hostname approved
+for the signed-in contributor. Display the server's hostname eligibility error
+for an unapproved hostname.
 
 Independent Redis fixed windows across replicas apply per minute:
 
@@ -84,49 +91,137 @@ no quota. Exhaustion returns 429 with `Retry-After: 60`; unavailable Redis retur
 
 ## Database ownership and manual approvals
 
-Run `go run ./cmd/migrate` explicitly with the existing Workbench table owner's
-credentials only after reviewing both embedded SQL files. They remain unchanged
-from the extraction and operate solely on `workbench_github_sources`,
-`workbench_tools`, `workbench_contributors`, their indexes, and the source-hostname
-guard. The migration command does not run collection AutoMigrate. Do not point
-live tests or accidental startup commands at a production migration target.
+Run `go run ./cmd/migrate` (or `/app/workbench-migrate` inside the container)
+explicitly with table-owner credentials after reviewing the four embedded
+Workbench SQL files. The hostname approval migration adds
+`workbench_source_host_approvals` with an empty initial allowlist. Existing
+approvals survive a rerun. Follow the release order below before granting
+external hostnames.
 
-Reuse the existing database, table names, Redis instance, Redis database number,
-and `workbench:*` namespace. No table copying, recreation, or session reset is
-required. Operators manually verify and insert sources and contributors; neither
-is approved by default. Source approval authorizes one exact `account.github.io`
-host, while contributor approval authorizes a verified human numeric GitHub ID.
-An active contributor may submit tools from any active hosting source.
+When upgrading a deployment that still uses `workbench_github_sources`, first
+review and back up those approvals. Stop the API version that uses that table
+before applying the migration. The ownership migration copies published hostname
+and login snapshots, disables tools previously hidden by revoked sources, and
+removes the obsolete source foreign key, table, and guard. It preserves tool IDs,
+URLs, timestamps, and existing attribution. Legacy source approvals require
+independent verification before any new hostname grants. Reruns skip incompatible
+legacy bootstrap DDL.
+
+### Contributor approval
+
+`workbench_contributors` governs GitHub sign-in and contributor eligibility.
+Manually verify the GitHub numeric user ID and username before inserting an
+active row. This example uses the account `Iotatfan`.
+
+```sql
+INSERT INTO workbench_contributors
+    (github_user_id, github_login, status, verified_at, created_at, updated_at)
+VALUES ('42773954', 'Iotatfan', 'active', now(), now(), now());
+```
+
+This account can sign in and submit `https://iotatfan.github.io/...` URLs
+under its contributor approval. The API reserves the `.github.io` namespace for
+own-account Pages submissions and rejects GitHub repository URLs.
+
+OAuth verifies the stable numeric ID and a case-insensitive match with the
+approved username. If an account is renamed, manually reverify and update its row,
+then sign in again. Sessions bind that verified username; old sessions are deleted
+on their next authenticated request after a username change. Pre-upgrade sessions
+without this binding require a fresh login. Ownership changes at GitHub are not
+polled during the eight-hour session; revoke the contributor when necessary.
+
+Reuse PostgreSQL and the existing Redis database and `workbench:*` namespace.
+No Redis flush, session copying, or tool recreation is needed.
+
+### External hostname approval
+
+An operator verifies that the active contributor controls the exact external
+hostname and can serve the tool over HTTPS. Store the lowercase ASCII hostname,
+using valid ASCII IDNA labels for internationalized names. Enter the hostname
+alone, such as `tools.example.com`. A grant covers all paths on that hostname.
+Each subdomain requires its own approval. Wildcards are invalid.
+
+After verification, use table-owner credentials and substitute the verified
+GitHub identity and hostname in this example. Rerun the statement after
+re-verification to refresh the same approval or to reactivate a revoked approval.
+One returned row confirms the grant. Zero rows means the active identity did
+not match.
+
+```sql
+WITH verified_contributor AS (
+    SELECT id
+    FROM public.workbench_contributors
+    WHERE github_user_id = '42773954'
+      AND lower(github_login) = 'iotatfan'
+      AND status = 'active'
+    FOR UPDATE
+)
+INSERT INTO public.workbench_source_host_approvals
+    (contributor_id, hostname, status, verified_at, created_at, updated_at)
+SELECT id, 'tools.example.com', 'active', now(), now(), now()
+FROM verified_contributor
+ON CONFLICT (contributor_id, hostname) DO UPDATE
+SET status = 'active',
+    verified_at = EXCLUDED.verified_at,
+    updated_at = EXCLUDED.updated_at
+RETURNING contributor_id, hostname, status;
+```
+
+Revoke the grant when the contributor loses control of the hostname or when the
+approval is withdrawn. Rerunning this update leaves an already revoked grant
+unchanged.
+
+```sql
+UPDATE public.workbench_source_host_approvals AS approval
+SET status = 'revoked', updated_at = now()
+FROM public.workbench_contributors AS contributor
+WHERE approval.contributor_id = contributor.id
+  AND contributor.github_user_id = '42773954'
+  AND approval.hostname = 'tools.example.com'
+  AND approval.status = 'active'
+RETURNING approval.contributor_id, approval.hostname, approval.status;
+```
+
+Hostname revocation blocks new submissions from that contributor on that
+hostname. Contributor revocation blocks all authenticated activity for the
+contributor. Published tools retain their hostname and author snapshots after
+either kind of revocation. Disable a published tool separately through
+`workbench_tools.status`. Historical unattributed tools retain null contributor
+attribution.
+
+### Runtime role
 
 Provision a separate runtime login through operator-controlled administration,
 with no ownership, superuser, role-creation, or database-creation privileges. Use
 the existing table-owner login only for migrations and manual administration.
-After creating a fresh runtime role, an owner may grant the following privileges
-in the shared database (example role name only; do not embed a password):
+After migration, grant the runtime role the privileges below. For an existing
+role with the earlier Workbench grants, apply the two grants for the hostname
+approval table.
 
 ```sql
 GRANT USAGE ON SCHEMA public TO workbench_runtime;
-GRANT SELECT ON TABLE public.workbench_github_sources,
-    public.workbench_contributors TO workbench_runtime;
-GRANT UPDATE (updated_at) ON public.workbench_github_sources TO workbench_runtime;
+GRANT SELECT ON TABLE public.workbench_contributors TO workbench_runtime;
 GRANT UPDATE (updated_at) ON public.workbench_contributors TO workbench_runtime;
 GRANT SELECT, INSERT ON TABLE public.workbench_tools TO workbench_runtime;
+GRANT SELECT (contributor_id, hostname, status)
+    ON TABLE public.workbench_source_host_approvals TO workbench_runtime;
+GRANT UPDATE (updated_at)
+    ON TABLE public.workbench_source_host_approvals TO workbench_runtime;
 ```
 
-The narrow UPDATE grants support `SELECT ... FOR UPDATE` on approval rows,
-without granting updates to approval status or identity columns; see
-[PostgreSQL privileges](https://www.postgresql.org/docs/17/ddl-priv.html).
+PostgreSQL requires an UPDATE privilege on at least one column for each table
+locked through `SELECT ... FOR UPDATE` or `SELECT ... FOR SHARE`. Tool creation
+locks the contributor first and then the matching external hostname approval
+through commit. The runtime role can update only the timestamp on each approval
+table. [PostgreSQL SELECT privileges](https://www.postgresql.org/docs/17/sql-select.html)
 Audit inherited and PUBLIC privileges so this login cannot access collection
 tables, create schema objects, or become a table owner. Do not apply broad shared
 schema privilege changes that would disrupt the collection backend. Role creation,
 password provisioning, grants, and ownership changes are operator steps and are
 not performed by this repository's migrations.
 
-Revoke a contributor to block future authenticated activity while preserving
-published tools. Revoke a hosting source to hide its tools on the next server
-read, or set a tool to disabled. Use transactions, locking contributor rows before
-source rows for related changes. Historical tools retain null contributor
-attribution. Approval does not establish tool-content or redirect safety.
+The contributor and hostname checks run before duplicate lookup. Catalog reads
+validate the published hostname snapshot. The API performs URL validation locally.
 
 ## Verify and release
 
@@ -143,6 +238,18 @@ Live tests require explicit disposable PostgreSQL through keyword-format
 `WORKBENCH_TEST_REDIS_ADDR`. PostgreSQL tests create/drop isolated schemas; Redis
 packages run sequentially to avoid interfering budgets. Tests never read another
 service's configuration. Missing endpoints skip live cases and must be reported.
+
+For an existing own-account Pages deployment, release in this order.
+
+1. Apply the explicit Workbench migration as the table owner.
+2. Apply the runtime grants for `workbench_source_host_approvals`.
+3. Update all API replicas and verify existing Pages submissions and catalog reads.
+4. Grant the first verified external hostname. Verify an approved submission and
+   its appearance in the public catalog.
+
+Older Pages-only replicas omit published external tools from catalog responses,
+so mixed versions or a rollback to Pages-only code can hide those entries while
+their rows remain in PostgreSQL.
 
 Deploy and verify this service against existing resources before deploying the
 collection-backend cleanup. Update frontend API routing and GitHub's registered

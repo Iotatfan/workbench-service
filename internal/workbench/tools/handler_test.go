@@ -74,6 +74,7 @@ func TestCreateRequiresContributorIdentity(t *testing.T) {
 
 func TestHandlerCreate(t *testing.T) {
 	valid := `{"name":" Tool ","url":"https://owner.github.io","category":"Developer"}`
+	external := strings.Replace(valid, "owner.github.io", "Tools.Example.COM:443", 1)
 	for _, tc := range []struct {
 		name, body string
 		err        error
@@ -82,6 +83,7 @@ func TestHandlerCreate(t *testing.T) {
 		calls      int
 	}{
 		{"created", valid, nil, 201, "", 1},
+		{"approved external", external, nil, 201, "", 1},
 		{"malformed", "{", nil, 400, "invalid_input", 0},
 		{"empty", "", nil, 400, "invalid_input", 0},
 		{"null", "null", nil, 400, "invalid_input", 0},
@@ -94,7 +96,8 @@ func TestHandlerCreate(t *testing.T) {
 		{"invalid metadata", `{"name":"","url":"https://owner.github.io","category":"Dev"}`, nil, 400, "invalid_input", 0},
 		{"oversize", strings.Repeat(" ", MaxBodyBytes+1), nil, 413, "payload_too_large", 0},
 		{"different owner", strings.Replace(valid, "owner.github.io", "other.github.io", 1), nil, 403, "source_not_whitelisted", 0},
-		{"unapproved", valid, ErrSourceNotWhitelisted, 403, "source_not_whitelisted", 1},
+		{"unapproved external", external, ErrSourceNotWhitelisted, 403, "source_not_whitelisted", 1},
+		{"invalid external", strings.Replace(external, ":443", ":8443", 1), nil, 400, "invalid_input", 0},
 		{"duplicate", valid, &DuplicateError{ToolID: "existing"}, 409, "tool_already_exists", 1},
 		{"offline", valid, errors.New("database offline"), 503, "service_unavailable", 1},
 		{"revoked contributor", valid, contributors.ErrNotApproved, 403, "contributor_not_whitelisted", 1},
@@ -123,7 +126,11 @@ func TestHandlerCreate(t *testing.T) {
 				if err := json.Unmarshal(response["tool"], &result); err != nil {
 					t.Fatal(err)
 				}
-				if result.Name != "Tool" || result.Description != "" || result.ID != "server-id" || result.URL != "https://owner.github.io/" || result.GitHubLogin != "owner" || result.CreatedAt.IsZero() {
+				wantURL := "https://owner.github.io/"
+				if tc.body == external {
+					wantURL = "https://tools.example.com/"
+				}
+				if result.Name != "Tool" || result.Description != "" || result.ID != "server-id" || result.URL != wantURL || result.GitHubLogin != "owner" || result.CreatedAt.IsZero() {
 					t.Fatalf("%+v", result)
 				}
 			}

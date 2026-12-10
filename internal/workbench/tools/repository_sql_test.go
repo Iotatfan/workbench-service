@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -352,7 +353,8 @@ func TestSQLRepositoryLockedUsernameAndOwnership(t *testing.T) {
 	}
 }
 
-func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
+func legacyIntegrationDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	db := integrationSchema(t, false)
 	for _, name := range []string{"20261109_workbench_sources_and_tools.sql", "20261110_workbench_contributors.sql"} {
 		sql, err := os.ReadFile("../../../migrations/" + name)
@@ -363,6 +365,11 @@ func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return db
+}
+
+func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
+	db := legacyIntegrationDB(t)
 	stamp := time.Now().UTC().Truncate(time.Second)
 	sourceID, hiddenID := uuid.NewString(), uuid.NewString()
 	for _, source := range []struct{ id, login, host, status string }{
@@ -396,6 +403,10 @@ func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
 	if db.Migrator().HasTable("workbench_github_sources") || db.Migrator().HasColumn("workbench_tools", "source_id") {
 		t.Fatal("legacy whitelist remains")
 	}
+	var hostCount int64
+	if err := db.Table("workbench_source_host_approvals").Count(&hostCount).Error; err != nil || hostCount != 0 {
+		t.Fatalf("unexpected external hostname approvals after legacy upgrade: %d, %v", hostCount, err)
+	}
 	var rows []Tool
 	if err := db.Order("canonical_url").Find(&rows).Error; err != nil || len(rows) != 2 {
 		t.Fatalf("rows=%v err=%v", rows, err)
@@ -418,5 +429,108 @@ func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
 	items, err := NewRepository(db).List(context.Background())
 	if err != nil || len(items) != 1 || items[0].ID != visibleID || items[0].GitHubLogin != "Original" {
 		t.Fatalf("catalog=%v err=%v", items, err)
+	}
+}
+
+func TestSourceHostApprovalsUpgradeFromOwnPages(t *testing.T) {
+	db := legacyIntegrationDB(t)
+	ownPages, err := os.ReadFile("../../../migrations/20261110_workbench_own_pages.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(string(ownPages)).Error; err != nil {
+		t.Fatal(err)
+	}
+	const approvalsTable = "workbench_source_host_approvals"
+	if db.Migrator().HasTable(approvalsTable) {
+		t.Fatal("own-Pages baseline already has hostname approvals")
+	}
+
+	ctx := context.Background()
+	principal := approvedContributor(t, db)
+	repository := NewRepository(db)
+	input := Input{Name: "Existing tool", URL: "https://owner.github.io/tool/", Category: "Dev"}
+	published, err := NewService(repository).Create(ctx, principal, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for run := 1; run <= 2; run++ {
+		if err := migrations.Workbench(ctx, db); err != nil {
+			t.Fatalf("upgrade run %d: %v", run, err)
+		}
+		var count int64
+		if err := db.Table(approvalsTable).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("upgrade run %d hostname approvals: %d, %v", run, count, err)
+		}
+		items, err := repository.List(ctx)
+		if err != nil || len(items) != 1 || items[0].ID != published.ID ||
+			items[0].URL != published.URL || items[0].GitHubLogin != principal.GitHubLogin {
+			t.Fatalf("upgrade run %d catalog: %v, %v", run, items, err)
+		}
+	}
+}
+
+func TestSourceHostApprovalsMigration(t *testing.T) {
+	db := integrationDB(t)
+	var count int64
+	if err := db.Table("workbench_source_host_approvals").Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("fresh database hostname approvals: %d, %v", count, err)
+	}
+	principal := approvedContributor(t, db)
+	otherID := uuid.NewString()
+	if err := db.Exec(`INSERT INTO workbench_contributors
+		(id, github_user_id, github_login, status, verified_at, created_at, updated_at)
+		VALUES (?, '43', 'Other', 'active', now(), now(), now())`, otherID).Error; err != nil {
+		t.Fatal(err)
+	}
+	insert := func(contributorID, hostname, status string) error {
+		return db.Exec(`INSERT INTO workbench_source_host_approvals
+			(contributor_id, hostname, status, verified_at, created_at, updated_at)
+			VALUES (?, ?, ?, now(), now(), now())`, contributorID, hostname, status).Error
+	}
+	const hostname = "tools.example.com"
+	if err := insert(principal.ID, hostname, "active"); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(otherID, hostname, "revoked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.Workbench(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	for contributorID, want := range map[string]string{principal.ID: "active", otherID: "revoked"} {
+		var status string
+		err := db.Raw(`SELECT status FROM workbench_source_host_approvals WHERE contributor_id = ? AND hostname = ?`,
+			contributorID, hostname).Row().Scan(&status)
+		if err != nil || status != want {
+			t.Fatalf("hostname approval after rerun: got %q, want %q, error %v", status, want, err)
+		}
+	}
+
+	for _, test := range []struct {
+		name, contributorID, hostname, status, sqlState string
+	}{
+		{name: "duplicate", contributorID: principal.ID, hostname: hostname, status: "active", sqlState: "23505"},
+		{name: "unknown contributor", contributorID: uuid.NewString(), hostname: hostname, status: "active", sqlState: "23503"},
+		{name: "unknown status", contributorID: principal.ID, hostname: "example.com", status: "pending", sqlState: "23514"},
+		{name: "wildcard", contributorID: principal.ID, hostname: "*.example.com", status: "active", sqlState: "23514"},
+		{name: "full URL", contributorID: principal.ID, hostname: "https://example.com", status: "active", sqlState: "23514"},
+		{name: "port", contributorID: principal.ID, hostname: "example.com:443", status: "active", sqlState: "23514"},
+		{name: "uppercase", contributorID: principal.ID, hostname: "Example.com", status: "active", sqlState: "23514"},
+		{name: "trailing dot", contributorID: principal.ID, hostname: "example.com.", status: "active", sqlState: "23514"},
+		{name: "empty label", contributorID: principal.ID, hostname: "example..com", status: "active", sqlState: "23514"},
+		{name: "long label", contributorID: principal.ID, hostname: strings.Repeat("a", 64) + ".com", status: "active", sqlState: "23514"},
+		{name: "IPv4", contributorID: principal.ID, hostname: "127.0.0.1", status: "active", sqlState: "23514"},
+		{name: "IPv4 alias", contributorID: principal.ID, hostname: "127.0x1", status: "active", sqlState: "23514"},
+		{name: "GitHub Pages", contributorID: principal.ID, hostname: "nested.other.github.io", status: "active", sqlState: "23514"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := insert(test.contributorID, test.hostname, test.status)
+			var databaseError interface{ SQLState() string }
+			if !errors.As(err, &databaseError) || databaseError.SQLState() != test.sqlState {
+				t.Fatalf("wanted SQLSTATE %s, got %v", test.sqlState, err)
+			}
+		})
 	}
 }

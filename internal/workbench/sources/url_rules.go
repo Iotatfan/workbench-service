@@ -7,11 +7,54 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 var ErrInvalidURL = errors.New("invalid tool URL")
 
-var pagesHost = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\.github\.io$`)
+const dnsLabel = `[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?`
+
+var (
+	pagesHost         = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\.github\.io$`)
+	dnsHostname       = regexp.MustCompile(`^(?:` + dnsLabel + `\.)+` + dnsLabel + `$`)
+	numericFinalLabel = regexp.MustCompile(`\.(?:[0-9]+|0x[0-9a-f]*)$`)
+)
+
+// IsGitHubPagesHost reports whether a canonical hostname is a Pages account host.
+func IsGitHubPagesHost(host string) bool {
+	return pagesHost.MatchString(host)
+}
+
+func canonicalHostname(raw string) (string, error) {
+	// Match ASCII before case normalization and enforce the approval table's DNS limits.
+	if len(raw) > 253 || !dnsHostname.MatchString(raw) {
+		return "", ErrInvalidURL
+	}
+	host := strings.ToLower(raw)
+	// Browsers treat numeric final labels as IPv4 address candidates.
+	if numericFinalLabel.MatchString(host) {
+		return "", ErrInvalidURL
+	}
+	switch host {
+	case "github.io", "github.com", "www.github.com":
+		return "", ErrInvalidURL
+	}
+	if strings.HasSuffix(host, ".github.io") && !IsGitHubPagesHost(host) {
+		return "", ErrInvalidURL
+	}
+	// Validate A-labels without applying IDNA hyphen rules to ordinary DNS labels.
+	for label := range strings.SplitSeq(host, ".") {
+		if !strings.HasPrefix(label, "xn--") {
+			continue
+		}
+		ascii, err := idna.Lookup.ToASCII(label)
+		if err != nil || ascii != label {
+			return "", ErrInvalidURL
+		}
+	}
+	return host, nil
+}
 
 // CanonicalURL follows browser dot-segment semantics, including encoded dots,
 // while preserving repeated slashes, path case, query order and fragments.
@@ -22,12 +65,12 @@ func CanonicalURL(raw string) (string, string, error) {
 		return "", "", ErrInvalidURL
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.User != nil {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.User != nil || strings.ContainsAny(u.Host, "[]") {
 		return "", "", ErrInvalidURL
 	}
-	host := strings.ToLower(u.Hostname())
-	if !pagesHost.MatchString(host) {
-		return "", "", ErrInvalidURL
+	host, err := canonicalHostname(u.Hostname())
+	if err != nil {
+		return "", "", err
 	}
 	if strings.Contains(u.Host, ":") {
 		port, err := strconv.Atoi(u.Port())
