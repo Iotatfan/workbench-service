@@ -4,7 +4,7 @@ Independent Go API for the shared Workbench tool catalog. Extracted from the
 collection backend; it has no dependency on that repository or its credentials.
 The service retains PostgreSQL data, Redis namespaces, and six Workbench routes.
 Approved contributors can submit tools from their own GitHub Pages hostname or an
-external hostname an operator has approved for them.
+external hostname covered by their exact or wildcard approval.
 
 ## Run and configure
 
@@ -58,7 +58,7 @@ Catalog responses remain `{tools:[...]}` and `{tool:...}`. Errors retain
 HTTPS URL, and category, with strict metadata and 8 KiB body limits. An invalid URL
 returns `400 invalid_input`. A valid URL on a hostname the contributor lacks
 permission to use returns `403 source_not_whitelisted`. Duplicates cannot overwrite
-metadata. [Complete API contract](workbench-backend-plan.md)
+metadata. [Backend plan and hostname policy](workbench-backend-plan.md)
 
 Login uses PKCE, state, and one-use browser binding. Only manually approved stable
 GitHub numeric user IDs can establish sessions; provider tokens are discarded.
@@ -72,9 +72,9 @@ and logout with credentials and `X-CSRF-Token`; both also require the exact
 configured frontend Origin. Tool use remains anonymous. CORS supports credentials
 only for the configured frontend origin. All backend responses are no-store;
 frontend-cached copies remain until refreshed. Render metadata as text. Explain
-that submissions require an own-account Pages URL or an external hostname approved
-for the signed-in contributor. Display the server's hostname eligibility error
-for an unapproved hostname.
+that submissions require an own-account Pages URL or an external hostname covered
+by an exact or wildcard approval for the signed-in contributor. Display the
+server's hostname eligibility error for an unapproved hostname.
 
 Independent Redis fixed windows across replicas apply per minute:
 
@@ -92,11 +92,11 @@ no quota. Exhaustion returns 429 with `Retry-After: 60`; unavailable Redis retur
 ## Database ownership and manual approvals
 
 Run `go run ./cmd/migrate` (or `/app/workbench-migrate` inside the container)
-explicitly with table-owner credentials after reviewing the four embedded
+explicitly with table-owner credentials after reviewing the five embedded
 Workbench SQL files. The hostname approval migration adds
-`workbench_source_host_approvals` with an empty initial allowlist. Existing
-approvals survive a rerun. Follow the release order below before granting
-external hostnames.
+`workbench_source_host_approvals` with an empty initial allowlist. The wildcard
+migration extends the existing hostname constraint and preserves approval rows.
+Follow the release order below before granting new external hostnames or patterns.
 
 When upgrading a deployment that still uses `workbench_github_sources`, first
 review and back up those approvals. Stop the API version that uses that table
@@ -135,15 +135,25 @@ No Redis flush, session copying, or tool recreation is needed.
 
 ### External hostname approval
 
-An operator verifies that the active contributor controls the exact external
-hostname and can serve the tool over HTTPS. Store the lowercase ASCII hostname,
-using valid ASCII IDNA labels for internationalized names. Enter the hostname
-alone, such as `tools.example.com`. A grant covers all paths on that hostname.
-Each subdomain requires its own approval. Wildcards are invalid.
+Before granting an approval, verify that the active contributor controls the
+hostname or the full subdomain scope of the wildcard and can serve tools over
+HTTPS. Store a lowercase ASCII hostname, using valid ASCII IDNA labels for
+internationalized names. A grant covers all paths on the hostnames it matches.
+
+- Use `tools.example.com` for an exact approval covering only that hostname.
+- Use `*.example.com` to cover subdomains at any depth, including
+  `tools.example.com` and `v2.tools.example.com`. Matching follows whole DNS
+  labels. The apex `example.com` needs its own exact grant.
+
+A wildcard pattern starts with a single `*.` followed by a domain with at least
+two DNS labels. Contributors submit concrete HTTPS URLs such as
+`https://tools.example.com/my-tool`. GitHub Pages hostnames remain subject to the
+own-account rule.
 
 After verification, use table-owner credentials and substitute the verified
-GitHub identity and hostname in this example. Rerun the statement after
-re-verification to refresh the same approval or to reactivate a revoked approval.
+GitHub identity and approval value in this example. Use a plain hostname for an
+exact grant. Rerun the statement after re-verification to refresh the same
+approval or to reactivate a revoked approval.
 One returned row confirms the grant. Zero rows means the active identity did
 not match.
 
@@ -158,7 +168,7 @@ WITH verified_contributor AS (
 )
 INSERT INTO public.workbench_source_host_approvals
     (contributor_id, hostname, status, verified_at, created_at, updated_at)
-SELECT id, 'tools.example.com', 'active', now(), now(), now()
+SELECT id, '*.example.com', 'active', now(), now(), now()
 FROM verified_contributor
 ON CONFLICT (contributor_id, hostname) DO UPDATE
 SET status = 'active',
@@ -167,9 +177,10 @@ SET status = 'active',
 RETURNING contributor_id, hostname, status;
 ```
 
-Revoke the grant when the contributor loses control of the hostname or when the
-approval is withdrawn. Rerunning this update leaves an already revoked grant
-unchanged.
+Revoke the grant when the contributor loses control of its scope or when the
+approval is withdrawn. Use the same literal hostname or wildcard value in the
+revocation as in the grant. Rerunning this update leaves an already revoked
+grant unchanged.
 
 ```sql
 UPDATE public.workbench_source_host_approvals AS approval
@@ -177,26 +188,25 @@ SET status = 'revoked', updated_at = now()
 FROM public.workbench_contributors AS contributor
 WHERE approval.contributor_id = contributor.id
   AND contributor.github_user_id = '42773954'
-  AND approval.hostname = 'tools.example.com'
+  AND approval.hostname = '*.example.com'
   AND approval.status = 'active'
 RETURNING approval.contributor_id, approval.hostname, approval.status;
 ```
 
-Hostname revocation blocks new submissions from that contributor on that
-hostname. Contributor revocation blocks all authenticated activity for the
-contributor. Published tools retain their hostname and author snapshots after
-either kind of revocation. Disable a published tool separately through
-`workbench_tools.status`. Historical unattributed tools retain null contributor
-attribution.
+Revocation blocks new submissions that depend on the revoked grant. A separate
+active grant for the same contributor can still authorize a matching hostname.
+Contributor revocation blocks all authenticated activity for the contributor.
+Published tools stay visible and retain their actual hostname and author
+snapshots. Disable a published tool separately through `workbench_tools.status`.
+Historical unattributed tools retain null contributor attribution.
 
 ### Runtime role
 
 Provision a separate runtime login through operator-controlled administration,
 with no ownership, superuser, role-creation, or database-creation privileges. Use
 the existing table-owner login only for migrations and manual administration.
-After migration, grant the runtime role the privileges below. For an existing
-role with the earlier Workbench grants, apply the two grants for the hostname
-approval table.
+After migration, grant the runtime role the privileges below. Exact and wildcard
+approvals use the same runtime privileges.
 
 ```sql
 GRANT USAGE ON SCHEMA public TO workbench_runtime;
@@ -239,7 +249,19 @@ Live tests require explicit disposable PostgreSQL through keyword-format
 packages run sequentially to avoid interfering budgets. Tests never read another
 service's configuration. Missing endpoints skip live cases and must be reported.
 
-For an existing own-account Pages deployment, release in this order.
+### Upgrade a deployment with exact hostname approvals
+
+1. Apply the wildcard migration with `go run ./cmd/migrate` or
+   `/app/workbench-migrate` as the table owner.
+2. Update every API replica and verify an existing exact grant still works.
+3. Add the first verified wildcard grant. Verify a submission for a matching
+   subdomain and check the public catalog for its URL.
+
+During a mixed-version rollout or rollback, an exact-only replica can list tools
+already published under wildcard grants. New submissions to that replica still
+require an exact external approval or the contributor's own GitHub Pages hostname.
+
+### Upgrade an own-account Pages deployment
 
 1. Apply the explicit Workbench migration as the table owner.
 2. Apply the runtime grants for `workbench_source_host_approvals`.

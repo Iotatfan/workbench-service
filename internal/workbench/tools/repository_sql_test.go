@@ -356,7 +356,13 @@ func TestSQLRepositoryLockedUsernameAndOwnership(t *testing.T) {
 func legacyIntegrationDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := integrationSchema(t, false)
-	for _, name := range []string{"20261109_workbench_sources_and_tools.sql", "20261110_workbench_contributors.sql"} {
+	applyMigrationFixtures(t, db, "20261109_workbench_sources_and_tools.sql", "20261110_workbench_contributors.sql")
+	return db
+}
+
+func applyMigrationFixtures(t *testing.T, db *gorm.DB, names ...string) {
+	t.Helper()
+	for _, name := range names {
 		sql, err := os.ReadFile("../../../migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -365,7 +371,6 @@ func legacyIntegrationDB(t *testing.T) *gorm.DB {
 			t.Fatal(err)
 		}
 	}
-	return db
 }
 
 func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
@@ -434,13 +439,7 @@ func TestLegacySourceUpgradePreservesCatalog(t *testing.T) {
 
 func TestSourceHostApprovalsUpgradeFromOwnPages(t *testing.T) {
 	db := legacyIntegrationDB(t)
-	ownPages, err := os.ReadFile("../../../migrations/20261110_workbench_own_pages.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Exec(string(ownPages)).Error; err != nil {
-		t.Fatal(err)
-	}
+	applyMigrationFixtures(t, db, "20261110_workbench_own_pages.sql")
 	const approvalsTable = "workbench_source_host_approvals"
 	if db.Migrator().HasTable(approvalsTable) {
 		t.Fatal("own-Pages baseline already has hostname approvals")
@@ -468,6 +467,32 @@ func TestSourceHostApprovalsUpgradeFromOwnPages(t *testing.T) {
 			items[0].URL != published.URL || items[0].GitHubLogin != principal.GitHubLogin {
 			t.Fatalf("upgrade run %d catalog: %v, %v", run, items, err)
 		}
+	}
+}
+
+func TestWildcardSourceHostApprovalsUpgrade(t *testing.T) {
+	db := legacyIntegrationDB(t)
+	applyMigrationFixtures(t, db, "20261110_workbench_own_pages.sql", "20261208_workbench_source_host_approvals.sql")
+	principal := approvedContributor(t, db)
+	const hostname = "tools.example.com"
+	const pattern = "*.example.com"
+	grantSourceHost(t, db, principal.ID, hostname)
+
+	ctx := context.Background()
+	if err := migrations.Workbench(ctx, db); err != nil {
+		t.Fatalf("upgrade exact-host approvals: %v", err)
+	}
+	grantSourceHost(t, db, principal.ID, pattern)
+	if err := migrations.Workbench(ctx, db); err != nil {
+		t.Fatalf("rerun wildcard migration: %v", err)
+	}
+
+	var hosts []string
+	err := db.Table("workbench_source_host_approvals").
+		Where("contributor_id = ? AND status = ?", principal.ID, "active").
+		Order("hostname").Pluck("hostname", &hosts).Error
+	if err != nil || len(hosts) != 2 || hosts[0] != pattern || hosts[1] != hostname {
+		t.Fatalf("approvals after upgrade and rerun: %v, %v", hosts, err)
 	}
 }
 
@@ -514,7 +539,14 @@ func TestSourceHostApprovalsMigration(t *testing.T) {
 		{name: "duplicate", contributorID: principal.ID, hostname: hostname, status: "active", sqlState: "23505"},
 		{name: "unknown contributor", contributorID: uuid.NewString(), hostname: hostname, status: "active", sqlState: "23503"},
 		{name: "unknown status", contributorID: principal.ID, hostname: "example.com", status: "pending", sqlState: "23514"},
-		{name: "wildcard", contributorID: principal.ID, hostname: "*.example.com", status: "active", sqlState: "23514"},
+		{name: "wildcard without dotted suffix", contributorID: principal.ID, hostname: "*.com", status: "active", sqlState: "23514"},
+		{name: "multiple wildcards", contributorID: principal.ID, hostname: "*.*.example.com", status: "active", sqlState: "23514"},
+		{name: "partial wildcard label", contributorID: principal.ID, hostname: "tools*.example.com", status: "active", sqlState: "23514"},
+		{name: "interior wildcard", contributorID: principal.ID, hostname: "tools.*.example.com", status: "active", sqlState: "23514"},
+		{name: "wildcard trailing dot", contributorID: principal.ID, hostname: "*.example.com.", status: "active", sqlState: "23514"},
+		{name: "wildcard IP", contributorID: principal.ID, hostname: "*.127.0.0.1", status: "active", sqlState: "23514"},
+		{name: "wildcard GitHub Pages", contributorID: principal.ID, hostname: "*.github.io", status: "active", sqlState: "23514"},
+		{name: "wildcard GitHub Pages account", contributorID: principal.ID, hostname: "*.owner.github.io", status: "active", sqlState: "23514"},
 		{name: "full URL", contributorID: principal.ID, hostname: "https://example.com", status: "active", sqlState: "23514"},
 		{name: "port", contributorID: principal.ID, hostname: "example.com:443", status: "active", sqlState: "23514"},
 		{name: "uppercase", contributorID: principal.ID, hostname: "Example.com", status: "active", sqlState: "23514"},

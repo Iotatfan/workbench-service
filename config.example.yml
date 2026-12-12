@@ -8,7 +8,8 @@ workbench:
   trusted_proxies: []
   # Operators manage sign-in approval in workbench_contributors.
   # Approved contributors can submit their own <username>.github.io URLs or
-  # external HTTPS URLs with an exact hostname grant in workbench_source_host_approvals.
+  # external HTTPS URLs with an exact or wildcard grant in workbench_source_host_approvals.
+  # A grant such as *.example.com covers subdomains at any depth. The apex needs its own grant.
   github:
     # Keep all empty to disable login and submissions. Public reads still work.
     client_id: ""

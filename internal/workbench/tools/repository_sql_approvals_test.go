@@ -96,11 +96,100 @@ func TestSQLRepositoryExternalSourceApproval(t *testing.T) {
 	}
 }
 
-func TestSQLRepositoryCreationHoldsSourceApprovalLock(t *testing.T) {
+func TestSQLRepositoryWildcardSourceApproval(t *testing.T) {
 	db := integrationDB(t)
 	principal := approvedContributor(t, db)
-	const host = "tools.example.com"
-	grantSourceHost(t, db, principal.ID, host)
+	now := time.Now().UTC()
+	second := contributors.Contributor{
+		ID: uuid.NewString(), GitHubUserID: "43", GitHubLogin: "Other", Status: "active",
+		VerifiedAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	other := contributors.Principal{ID: second.ID, GitHubUserID: second.GitHubUserID, GitHubLogin: second.GitHubLogin}
+	const pattern = "*.example.com"
+	grantSourceHost(t, db, principal.ID, pattern)
+
+	ctx := context.Background()
+	repository := NewRepository(db)
+	service := NewService(repository)
+	submit := func(as contributors.Principal, url string) (Item, error) {
+		return service.Create(ctx, as, Input{Name: "Tool", URL: url, Category: "Dev"})
+	}
+	for _, host := range []string{"example.com", "tools.not-example.com", "tools.example.com.evil.test"} {
+		if _, err := submit(principal, "https://"+host+"/"); !errors.Is(err, ErrSourceNotWhitelisted) {
+			t.Fatalf("unexpected approval for %s: %v", host, err)
+		}
+	}
+
+	const directHost = "tools.example.com"
+	const directURL = "https://" + directHost + "/tool/"
+	const nestedURL = "https://nested.tools.example.com/tool/"
+	if _, err := submit(other, directURL); !errors.Is(err, ErrSourceNotWhitelisted) {
+		t.Fatalf("cross-contributor wildcard returned %v", err)
+	}
+	published := make(map[string]string)
+	for _, test := range []struct{ inputURL, host, canonicalURL string }{
+		{"HTTPS://Tools.Example.COM:443/a/../tool/", directHost, directURL},
+		{nestedURL, "nested.tools.example.com", nestedURL},
+	} {
+		created, err := submit(principal, test.inputURL)
+		if err != nil {
+			t.Fatalf("submit %s: %v", test.inputURL, err)
+		}
+		if created.URL != test.canonicalURL || created.GitHubLogin != principal.GitHubLogin {
+			t.Fatalf("unexpected published tool: %+v", created)
+		}
+		var stored Tool
+		if err := db.Take(&stored, "id = ?", created.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if stored.SourceHostname != test.host || stored.CreatedByContributorID == nil || *stored.CreatedByContributorID != principal.ID {
+			t.Fatalf("unexpected persisted attribution: %+v", stored)
+		}
+		published[created.URL] = created.ID
+	}
+
+	grantSourceHost(t, db, principal.ID, directHost)
+	if err := db.Exec(`UPDATE workbench_source_host_approvals SET status = 'revoked', updated_at = now()
+		WHERE contributor_id = ? AND hostname = ?`, principal.ID, pattern).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(principal, nestedURL); !errors.Is(err, ErrSourceNotWhitelisted) {
+		t.Fatalf("revoked wildcard should deny before duplicate lookup: %v", err)
+	}
+	var duplicate *DuplicateError
+	if _, err := submit(principal, directURL); !errors.As(err, &duplicate) || duplicate.ToolID != published[directURL] {
+		t.Fatalf("remaining exact approval should allow duplicate lookup: %v", err)
+	}
+
+	items, err := repository.List(ctx)
+	if err != nil || len(items) != len(published) {
+		t.Fatalf("unexpected catalog after revocation: %+v %v", items, err)
+	}
+	for _, item := range items {
+		if item.ID != published[item.URL] || item.GitHubLogin != principal.GitHubLogin {
+			t.Fatalf("unexpected published snapshot: %+v", item)
+		}
+	}
+}
+
+func TestSQLRepositoryCreationHoldsSourceApprovalLock(t *testing.T) {
+	const host = "nested.tools.example.com"
+	t.Run("exact", func(t *testing.T) {
+		testCreationHoldsSourceApprovalLock(t, host, host)
+	})
+	t.Run("wildcard", func(t *testing.T) {
+		testCreationHoldsSourceApprovalLock(t, host, "*.example.com")
+	})
+}
+
+func testCreationHoldsSourceApprovalLock(t *testing.T, host, approval string) {
+	t.Helper()
+	db := integrationDB(t)
+	principal := approvedContributor(t, db)
+	grantSourceHost(t, db, principal.ID, approval)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -132,7 +221,7 @@ func TestSQLRepositoryCreationHoldsSourceApprovalLock(t *testing.T) {
 	// A status update needs FOR NO KEY UPDATE, which conflicts with FOR SHARE.
 	var lockedHost string
 	err := db.WithContext(ctx).Raw(`SELECT hostname FROM workbench_source_host_approvals
-		WHERE contributor_id = ? AND hostname = ? FOR NO KEY UPDATE NOWAIT`, principal.ID, host).Row().Scan(&lockedHost)
+		WHERE contributor_id = ? AND hostname = ? FOR NO KEY UPDATE NOWAIT`, principal.ID, approval).Row().Scan(&lockedHost)
 	var databaseError interface{ SQLState() string }
 	if !errors.As(err, &databaseError) || databaseError.SQLState() != "55P03" {
 		t.Fatalf("revocation lock was not blocked: %v", err)
@@ -147,7 +236,7 @@ func TestSQLRepositoryCreationHoldsSourceApprovalLock(t *testing.T) {
 		t.Fatal("creation did not complete")
 	}
 	if err := db.WithContext(ctx).Exec(`UPDATE workbench_source_host_approvals SET status = 'revoked', updated_at = now()
-		WHERE contributor_id = ? AND hostname = ?`, principal.ID, host).Error; err != nil {
+		WHERE contributor_id = ? AND hostname = ?`, principal.ID, approval).Error; err != nil {
 		t.Fatal(err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -85,7 +86,7 @@ func requireSourceApproval(tx *gorm.DB, contributor contributors.Principal, host
 	// Hold the approval through commit so a revocation cannot race the insert.
 	var approval struct{ Hostname string }
 	err := tx.Table("workbench_source_host_approvals").Select("hostname").
-		Where("contributor_id = ? AND hostname = ? AND status = ?", contributor.ID, host, "active").
+		Where("contributor_id = ? AND hostname IN ? AND status = ?", contributor.ID, sourceApprovalKeys(host), "active").
 		Clauses(clause.Locking{Strength: "SHARE"}).Take(&approval).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrSourceNotWhitelisted
@@ -94,4 +95,17 @@ func requireSourceApproval(tx *gorm.DB, contributor contributors.Principal, host
 		return fmt.Errorf("lock workbench source host approval: %w", err)
 	}
 	return nil
+}
+
+// sourceApprovalKeys includes wildcards for proper parent domains of a canonical hostname.
+func sourceApprovalKeys(host string) []string {
+	keys := []string{host}
+	// Stop before the final dot because a wildcard base needs at least two labels.
+	lastDot := strings.LastIndexByte(host, '.')
+	for i := 0; i < lastDot; i++ {
+		if host[i] == '.' {
+			keys = append(keys, "*"+host[i:])
+		}
+	}
+	return keys
 }
